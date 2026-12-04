@@ -1,0 +1,41 @@
+# Build output (ArduPilot working tree)
+build/
+build.*/
+*.o
+*.d
+*.a
+*.so
+*.elf
+*.apj
+*.hex
+*.map
+*.lst
+
+# SITL / flight-test artefacts
+logs/
+eeprom.bin
+*.BIN
+*.bin
+*.tlog
+*.rlog
+*.parm
+*.waypoints
+*.log
+mav.*
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Patch leftovers
+*.rej
+*.orig
+
+# Local environment
+venv/
+.venv/
+.env
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

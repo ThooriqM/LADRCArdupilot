@@ -1,0 +1,496 @@
+diff --git a/ArduPlane/mode_autotune.cpp b/ArduPlane/mode_autotune.cpp
+index cbbf5a2..d948513 100644
+--- a/ArduPlane/mode_autotune.cpp
++++ b/ArduPlane/mode_autotune.cpp
+@@ -1,11 +1,20 @@
+ #include "mode.h"
+ #include "Plane.h"
++#include <APM_Control/AP_ADRC.h>
+ 
+ bool ModeAutoTune::_enter()
+ {
++#if AP_ADRC_ENABLED
++    // ADRC build: AP_AutoTune only understands PID gains and saves them into
++    // RLL_RATE_*/PTCH_RATE_*, which in this build mean wc/wo/b0. Refuse the
++    // mode instead of silently doing nothing or corrupting the tuning.
++    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "AUTOTUNE disabled in ADRC build");
++    return false;
++#else
+     plane.autotune_start();
+ 
+     return true;
++#endif
+ }
+ 
+ 
+diff --git a/libraries/APM_Control/AP_ADRC.cpp b/libraries/APM_Control/AP_ADRC.cpp
+new file mode 100644
+index 0000000..e64c902
+--- /dev/null
++++ b/libraries/APM_Control/AP_ADRC.cpp
+@@ -0,0 +1,93 @@
++#include "AP_ADRC.h"
++
++#include <AP_Math/AP_Math.h>
++
++static constexpr float ADRC_MAX_STEP_S = 0.001f;
++static constexpr uint8_t ADRC_MAX_SUBSTEPS = 20;
++
++static float lpf_alpha(float cutoff_hz, float dt)
++{
++    if (cutoff_hz <= 0) {
++        return 1.0f;
++    }
++    const float rc = 1.0f / (2.0f * M_PI * cutoff_hz);
++    return dt / (dt + rc);
++}
++
++float AP_ADRC::update(float target, float measured, float dt,
++                      float wc, float wo, float b0, float i_limit_deg,
++                      float filt_t_hz, float filt_e_hz,
++                      float smax, float srtau,
++                      bool freeze_disturbance,
++                      float &p_term, float &i_term, float &d_term)
++{
++    p_term = 0;
++    i_term = 0;
++    d_term = 0;
++
++    if (dt <= 0) {
++        return 0;
++    }
++
++    if (!initialised) {
++        target_filt = target;
++        measured_filt = measured;
++        z1 = measured;
++        z2 = 0;
++        u_prev = 0;
++        initialised = true;
++    }
++
++    slew_max = smax;
++    slew_tau = MAX(srtau, 0.1f);
++
++    const float alpha_t = lpf_alpha(filt_t_hz, dt);
++    const float alpha_e = lpf_alpha(filt_e_hz, dt);
++    target_filt += alpha_t * (target - target_filt);
++    measured_filt += alpha_e * (measured - measured_filt);
++
++    wc = MAX(wc, 0.05f);
++    wo = MAX(wo, 0.5f);
++    b0 = MAX(fabsf(b0), 1.0e-4f);
++
++    const float beta1 = 2.0f * wo;
++    const float beta2 = wo * wo;
++
++    uint8_t substeps = 1;
++    const float raw_substeps = ceilf(dt / ADRC_MAX_STEP_S);
++    if (raw_substeps > ADRC_MAX_SUBSTEPS) {
++        substeps = ADRC_MAX_SUBSTEPS;
++    } else if (raw_substeps > 1) {
++        substeps = (uint8_t)raw_substeps;
++    }
++    const float h = dt / substeps;
++
++    for (uint8_t i = 0; i < substeps; i++) {
++        const float e = z1 - measured_filt;
++        z1 += h * (z2 + b0 * u_prev - beta1 * e);
++        if (!freeze_disturbance) {
++            z2 += h * (-beta2 * e);
++        }
++    }
++
++    p_term = wc * (target_filt - z1) / b0;
++    i_term = constrain_float(-z2 / b0, -i_limit_deg, i_limit_deg);
++
++    float out = p_term + i_term;
++
++    // same anti-oscillation limiter the PID path uses; without it a high-gain
++    // ADRC tuning trades smaller deviations for constant servo chatter
++    if (smax > 0) {
++        const float modifier = limiter.modifier(out, dt);
++        p_term *= modifier;
++        i_term *= modifier;
++        out *= modifier;
++    }
++
++    d_term = 0;
++
++    out = constrain_float(out, -45.0f, 45.0f);
++    u_prev = out;
++
++    return out;
++}
+diff --git a/libraries/APM_Control/AP_ADRC.h b/libraries/APM_Control/AP_ADRC.h
+new file mode 100644
+index 0000000..1559656
+--- /dev/null
++++ b/libraries/APM_Control/AP_ADRC.h
+@@ -0,0 +1,72 @@
++#pragma once
++
++#include <AP_Common/AP_Common.h>
++#include <Filter/SlewLimiter.h>
++
++#ifndef AP_ADRC_ENABLED
++#define AP_ADRC_ENABLED 1
++#endif
++
++/*
++  Linear Active Disturbance Rejection Controller (LADRC) for the roll/pitch
++  rate loop of AP_FW_Controller.
++
++  First-order form, because a rate loop is a first-order plant:
++
++      y_dot = f + b0*u
++
++      e   = z1 - y
++      z1 += dt*(z2 + b0*u_prev - beta1*e)      beta1 = 2*wo
++      z2 += dt*(-beta2*e)                      beta2 = wo^2
++      u   = (wc*(r - z1) - z2) / b0
++
++  Target and measurement are low-pass filtered with the same FLTT/FLTD values
++  the PID path uses, and the combined output goes through the same
++  SlewLimiter (SMAX/SRTAU) so aggressive tuning does not turn into servo
++  chatter.
++
++  Parameter mapping (names unchanged, values reinterpreted):
++    <axis>_RATE_P  -> wc   : control bandwidth (rad/s)
++    <axis>_RATE_I  -> wo   : observer bandwidth (rad/s)
++    <axis>_RATE_D  -> b0   : system gain (rate acceleration per unit output)
++    <axis>_RATE_FF -> kff  : feed-forward, applied by the caller
++ */
++class AP_ADRC {
++public:
++    AP_ADRC() = default;
++
++    void reset()
++    {
++        z1 = 0;
++        z2 = 0;
++        u_prev = 0;
++        target_filt = 0;
++        measured_filt = 0;
++        initialised = false;
++    }
++
++    void decay_disturbance(float factor)
++    {
++        z2 *= factor;
++    }
++
++    float update(float target, float measured, float dt,
++                 float wc, float wo, float b0, float i_limit_deg,
++                 float filt_t_hz, float filt_e_hz,
++                 float smax, float srtau,
++                 bool freeze_disturbance,
++                 float &p_term, float &i_term, float &d_term);
++
++private:
++    float z1;
++    float z2;
++    float u_prev;
++    float target_filt;
++    float measured_filt;
++    bool initialised;
++
++    // referenced by the SlewLimiter, so they must outlive it
++    float slew_max;
++    float slew_tau;
++    SlewLimiter limiter{slew_max, slew_tau};
++};
+diff --git a/libraries/APM_Control/AP_FW_Controller.cpp b/libraries/APM_Control/AP_FW_Controller.cpp
+index a6d0308..ae86eef 100644
+--- a/libraries/APM_Control/AP_FW_Controller.cpp
++++ b/libraries/APM_Control/AP_FW_Controller.cpp
+@@ -36,13 +36,112 @@ AP_FW_Controller::AP_FW_Controller(const AP_FixedWing &parms, const AC_PID::Defa
+ float AP_FW_Controller::_get_rate_out(float desired_rate, float scaler, bool disable_integrator, float aspeed, bool ground_mode)
+ {
+     const float dt = AP::scheduler().get_loop_period_s();
++    const float rate = get_measured_rate();
++    const bool underspeed = is_underspeed(aspeed);
++
++#if AP_ADRC_ENABLED
++    /*
++      ADRC test build: the roll and pitch rate loops run a linear active
++      disturbance rejection controller instead of AC_PID. Parameter names are
++      unchanged and their meaning is remapped:
++        <axis>_RATE_P -> wc (control bandwidth)
++        <axis>_RATE_I -> wo (observer bandwidth)
++        <axis>_RATE_D -> b0 (system gain)
++      Target and measurement are scaled exactly like the PID path was
++      (scaler^2), and b0 is scaled with them so tuning does not drift with
++      airspeed. ground_mode is intentionally not special-cased.
++    */
++    (void)ground_mode;
++
++    const float scale2 = scaler * scaler;
++    const float target_scaled = radians(desired_rate) * scale2;
++    const float measured_scaled = rate * scale2;
++    // floor the scaling at 1.0: below cruise speed the scaler shrinks and a
++    // plain scale2 would raise the effective gain exactly when the aircraft
++    // has the least control authority (seen as takeoff pitch overshoot)
++    const float b0_scaled = rate_pid.kD().get() * MAX(scale2, 1.0f);
++
++    float p_term;
++    float i_term;
++    float d_term;
++    const float i_limit_deg = constrain_float(rate_pid.kIMAX().get(), 0.05f, 1.0f) * 45.0f;
++    float out_deg = adrc.update(target_scaled, measured_scaled, dt,
++                                rate_pid.kP().get(), rate_pid.kI().get(), b0_scaled,
++                                i_limit_deg,
++                                rate_pid.filt_T_hz().get(), rate_pid.filt_D_hz().get(),
++                                rate_pid.slew_limit().get(), 1.0f,
++                                disable_integrator || underspeed,
++                                p_term, i_term, d_term);
++
++    // rate feed-forward, same law as AC_PID (FF = kff * target): gives the
++    // surface an immediate kick proportional to the demanded rate instead of
++    // waiting for the ADRC loop to build an error first
++    const float eas2tas = AP::ahrs().get_EAS2TAS();
++    const float ff_deg = degrees(ff_scale * rate_pid.ff().get() * target_scaled / (scaler * eas2tas));
++    ff_scale = 1.0f;
++    out_deg = constrain_float(out_deg + ff_deg, -45.0f, 45.0f);
++
++    _pid_info = AP_PIDInfo{};
++    auto &pinfo = _pid_info;
++    pinfo.P = p_term;
++    pinfo.I = i_term;
++    pinfo.D = d_term;
++    pinfo.FF = ff_deg;
++    pinfo.DFF = 0;
++    pinfo.error = desired_rate - degrees(rate);
++    pinfo.target = desired_rate;
++    pinfo.actual = degrees(rate);
++
++    _last_out = out_deg;
+ 
++    return constrain_float(out_deg * 100, -4500, 4500);
++#elif AP_INDI_ENABLED
++    /*
++      INDI test build: incremental control. Parameter names unchanged:
++        <axis>_RATE_P -> kp (rate error gain), <axis>_RATE_D -> G (effectiveness),
++        FLTD -> derivative filter. The loop differentiates the measured rate, so
++        gyro noise is the dominant risk; that is what this build is meant to test.
++    */
++    (void)ground_mode;
++
++    const float scale2 = scaler * scaler;
++    const float target_scaled = radians(desired_rate) * scale2;
++    const float measured_scaled = rate * scale2;
++    const float G_scaled = rate_pid.kD().get() * MAX(scale2, 1.0f);
++
++    float p_term;
++    float i_term;
++    float d_term;
++    float out_deg = indi.update(target_scaled, measured_scaled, dt,
++                                rate_pid.kP().get(), G_scaled,
++                                rate_pid.filt_D_hz().get(),
++                                disable_integrator || underspeed,
++                                p_term, i_term, d_term);
++
++    const float eas2tas = AP::ahrs().get_EAS2TAS();
++    const float ff_deg = degrees(ff_scale * rate_pid.ff().get() * target_scaled / (scaler * eas2tas));
++    ff_scale = 1.0f;
++    out_deg = constrain_float(out_deg + ff_deg, -45.0f, 45.0f);
++
++    _pid_info = AP_PIDInfo{};
++    auto &pinfo = _pid_info;
++    pinfo.P = p_term;
++    pinfo.I = i_term;
++    pinfo.D = d_term;
++    pinfo.FF = ff_deg;
++    pinfo.DFF = 0;
++    pinfo.error = desired_rate - degrees(rate);
++    pinfo.target = desired_rate;
++    pinfo.actual = degrees(rate);
++
++    _last_out = out_deg;
++
++    return constrain_float(out_deg * 100, -4500, 4500);
++#else
+     const float eas2tas = AP::ahrs().get_EAS2TAS();
+     bool limit_I = fabsf(_last_out) >= 45;
+-    const float rate = get_measured_rate();
+     const float old_I = rate_pid.get_i();
+ 
+-    const bool underspeed = is_underspeed(aspeed);
+     if (underspeed) {
+         limit_I = true;
+     }
+@@ -102,6 +201,7 @@ float AP_FW_Controller::_get_rate_out(float desired_rate, float scaler, bool dis
+ 
+     // output is scaled to notional centidegrees of deflection
+     return constrain_float(out * 100, -4500, 4500);
++#endif
+ }
+ 
+ /*
+@@ -115,6 +215,8 @@ float AP_FW_Controller::get_rate_out(float desired_rate, float scaler)
+ void AP_FW_Controller::reset_I()
+ {
+     rate_pid.reset_I();
++    adrc.reset();
++    indi.reset();
+ }
+ 
+ /*
+@@ -125,6 +227,7 @@ void AP_FW_Controller::decay_I()
+     // this reduces integrator by 95% over 2s
+     _pid_info.I *= 0.995f;
+     rate_pid.set_integrator(rate_pid.get_i() * 0.995);
++    adrc.decay_disturbance(0.995f);
+ }
+ 
+ /*
+diff --git a/libraries/APM_Control/AP_FW_Controller.h b/libraries/APM_Control/AP_FW_Controller.h
+index 5cd81bd..3fe275b 100644
+--- a/libraries/APM_Control/AP_FW_Controller.h
++++ b/libraries/APM_Control/AP_FW_Controller.h
+@@ -3,6 +3,8 @@
+ #include <AP_Common/AP_Common.h>
+ #include "AP_AutoTune.h"
+ #include <AC_PID/AC_PID.h>
++#include "AP_ADRC.h"
++#include "AP_INDI.h"
+ 
+ class AP_FW_Controller
+ {
+@@ -50,6 +52,8 @@ protected:
+     bool failed_autotune_alloc;
+     float _last_out;
+     AC_PID rate_pid;
++    AP_ADRC adrc;
++    AP_INDI indi;
+     float angle_err_deg;
+     float ff_scale = 1.0;
+ 
+diff --git a/libraries/APM_Control/AP_INDI.cpp b/libraries/APM_Control/AP_INDI.cpp
+new file mode 100644
+index 0000000..d2ebbac
+--- /dev/null
++++ b/libraries/APM_Control/AP_INDI.cpp
+@@ -0,0 +1,58 @@
++#include "AP_INDI.h"
++
++#include <AP_Math/AP_Math.h>
++
++static float lpf_alpha(float cutoff_hz, float dt)
++{
++    if (cutoff_hz <= 0) {
++        return 1.0f;
++    }
++    const float rc = 1.0f / (2.0f * M_PI * cutoff_hz);
++    return dt / (dt + rc);
++}
++
++float AP_INDI::update(float target, float measured, float dt,
++                      float kp, float G, float filt_hz, bool freeze,
++                      float &p_term, float &i_term, float &d_term)
++{
++    p_term = 0;
++    i_term = 0;
++    d_term = 0;
++
++    if (dt <= 0) {
++        return 0;
++    }
++
++    if (!initialised) {
++        rate_filt = measured;
++        prev_rate = measured;
++        rate_dot_filt = 0;
++        u_prev = 0;
++        initialised = true;
++    }
++
++    // pre-filter the measurement before differentiating: differentiating raw gyro
++    // turns sensor noise into a full-scale deflection command at 50 Hz
++    constexpr float INDI_RATE_FILT_HZ = 20.0f;
++    rate_filt += lpf_alpha(INDI_RATE_FILT_HZ, dt) * (measured - rate_filt);
++    const float raw_dot = (rate_filt - prev_rate) / dt;
++    prev_rate = rate_filt;
++    rate_dot_filt += lpf_alpha(filt_hz, dt) * (raw_dot - rate_dot_filt);
++
++    kp = MAX(kp, 0.1f);
++    G = MAX(fabsf(G), 1.0e-3f);
++
++    const float rate_dot = freeze ? 0.0f : rate_dot_filt;
++    const float nu = kp * (target - measured);
++    const float delta_u = (nu - rate_dot) / G;
++
++    // incremental command, clamped to the same authority as the other controllers
++    u_prev = constrain_float(u_prev + delta_u, -45.0f, 45.0f);
++
++    p_term = nu / G;
++    i_term = -rate_dot / G;
++    d_term = 0;
++
++    return u_prev;
++}
++
+diff --git a/libraries/APM_Control/AP_INDI.h b/libraries/APM_Control/AP_INDI.h
+new file mode 100644
+index 0000000..092956d
+--- /dev/null
++++ b/libraries/APM_Control/AP_INDI.h
+@@ -0,0 +1,58 @@
++#pragma once
++
++#include <AP_Common/AP_Common.h>
++
++// Enable the INDI rate controller instead of ADRC or the stock PID.
++#ifndef AP_INDI_ENABLED
++#define AP_INDI_ENABLED 0
++#endif
++
++/*
++  Incremental Nonlinear Dynamic Inversion (INDI) for the roll/pitch rate loop.
++
++  Instead of commanding an absolute surface deflection, INDI asks "how much do I
++  need to change the current deflection, given how fast the aircraft is already
++  rotating and how fast I want it to change?":
++
++      rate_dot  = filtered d(measured_rate)/dt
++      nu        = kp * (target_rate - measured_rate)      desired angular accel
++      delta_u   = (nu - rate_dot) / G
++      u         = clamp(u_prev + delta_u)
++
++  G is the control effectiveness: angular acceleration produced per degree of
++  deflection. It is the only plant knowledge INDI needs, which is what makes it
++  robust to mass/CG/speed changes, but it also makes the loop sensitive to a
++  noisy rate signal because it differentiates the gyro.
++
++  Parameter mapping (names unchanged):
++    <axis>_RATE_P -> kp : rate error gain (1/s)
++    <axis>_RATE_I -> unused (kept for interface parity)
++    <axis>_RATE_D -> G  : control effectiveness, same role as b0 in the ADRC build
++    FLTD           -> derivative low-pass cutoff
++ */
++class AP_INDI {
++public:
++    AP_INDI() = default;
++
++    void reset()
++    {
++        rate_filt = 0;
++        prev_rate = 0;
++        rate_dot_filt = 0;
++        u_prev = 0;
++        initialised = false;
++    }
++
++    void decay_disturbance(float) {}
++
++    float update(float target, float measured, float dt,
++                 float kp, float G, float filt_hz, bool freeze,
++                 float &p_term, float &i_term, float &d_term);
++
++private:
++    float rate_filt;
++    float prev_rate;
++    float rate_dot_filt;
++    float u_prev;
++    bool initialised;
++};

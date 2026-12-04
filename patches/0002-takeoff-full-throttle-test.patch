@@ -1,0 +1,22 @@
+diff --git a/ArduPlane/takeoff.cpp b/ArduPlane/takeoff.cpp
+index 55ed2f9..09e2cc2 100644
+--- a/ArduPlane/takeoff.cpp
++++ b/ArduPlane/takeoff.cpp
+@@ -266,6 +266,17 @@ void Plane::takeoff_calc_pitch(void)
+  * These limits are meant to be used exclusively by Plane::apply_throttle_limits().
+  */
+ void Plane::takeoff_calc_throttle() {
++    // ADRC test build: takeoff throttle is hardcoded to full throttle with no
++    // conditions while the vehicle is in the TAKEOFF flight stage. This
++    // function is also called for NAV_LAND during ABORT_LANDING, so the stock
++    // logic below is kept for every other flight stage.
++    if (flight_stage == AP_FixedWing::FlightStage::TAKEOFF) {
++        takeoff_state.throttle_lim_max = 100.0f;
++        takeoff_state.throttle_lim_min = 100.0f;
++        calc_throttle();
++        return;
++    }
++
+     // Initialize the maximum throttle limit.
+     if (aparm.takeoff_throttle_max != 0) {
+         takeoff_state.throttle_lim_max = aparm.takeoff_throttle_max;
