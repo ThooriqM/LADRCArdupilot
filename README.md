@@ -13,6 +13,76 @@ first-order Linear Active Disturbance Rejection Controller (LADRC).
 * Status: **SITL-verified, not flight-tested.** Do not fly this without your own
   bench and flight testing.
 
+## Prerequisites
+
+The patch adds no dependencies; the surrounding build does.
+
+- **ArduPilot at `d9c5097` with submodules.** Patch 0001 only applies to that
+  commit, and `waf` needs a complete tree:
+
+  ```bash
+  git clone --recurse-submodules https://github.com/ArduPilot/ardupilot
+  cd ardupilot
+  git checkout d9c5097
+  git submodule update --init --recursive   # no-op after a recursive clone
+  ```
+
+  A different base needs `git apply --3way` plus a hunk-by-hunk review of
+  `_get_rate_out()`.
+
+- **git, make, gawk, gcc/g++.** SITL builds with the host compiler.
+- **ARM cross-compiler for flight boards:** ArduPilot's pinned
+  `gcc-arm-none-eabi-10-2020-q4-major` from
+  `firmware.ardupilot.org/Tools/STM32-tools/`. ArduPilot is only tested with
+  that toolchain; a distro `arm-none-eabi-gcc` package is not a substitute.
+  SITL does not need it.
+- **Python 3 + venv:** `empy==3.3.4` (the 4.x line breaks the build),
+  `intelhex` (only for `arduplane_with_bl.hex`), `pexpect` (`sim_vehicle.py`),
+  `pyserial` (`Tools/scripts/uploader.py`). `pymavlink`/MAVProxy only for
+  SITL and autotest.
+- **Linux serial access:** user in `dialout`; `ModemManager`/`brltty` must not
+  claim `/dev/ttyACMx` — ArduPilot's prereq script removes both for this
+  reason.
+- Optional: `ccache`.
+
+On Ubuntu/Debian, from inside the ArduPilot tree:
+
+```bash
+Tools/environment_install/install-prereqs-ubuntu.sh -y
+. ~/.profile
+```
+
+It installs the packages, the ARM toolchain and (on recent releases) the venv.
+On other distributions install the equivalents by hand; `BASE_PKGS` and
+`PYTHON_PKGS` in that script are the authoritative lists. On Fedora:
+
+```bash
+sudo dnf install git make gawk gcc gcc-c++ python3 python3-pip python3-devel ccache
+```
+
+and use the pinned ARM tarball, not dnf's `arm-none-eabi` package.
+
+---
+
+**Contents**
+
+- [Why first order](#why-first-order)
+- [Parameters: same names, different meaning](#parameters-same-names-different-meaning)
+  - [Tuning order that worked](#tuning-order-that-worked)
+- [Repository layout](#repository-layout)
+- [Apply](#apply)
+- [Build](#build)
+- [Building for another board](#building-for-another-board)
+- [Flashing the .apj](#flashing-the-apj)
+- [AUTOTUNE is blocked in an ADRC build](#autotune-is-blocked-in-an-adrc-build)
+- [Measured results (SITL, ArduPlane 4.7.3, 50 Hz loop)](#measured-results-sitl-arduplane-473-50-hz-loop)
+  - [Hard case: gyro noise, 50% turbulence, rotating wind](#hard-case-gyro-noise-50-turbulence-rotating-wind)
+- [Cost on the target board](#cost-on-the-target-board)
+- [Warning: patch 0002 is a test hack](#warning-patch-0002-is-a-test-hack)
+- [Limitations and rollback](#limitations-and-rollback)
+- [How the patch in this repo was verified](#how-the-patch-in-this-repo-was-verified)
+- [Credits and license](#credits-and-license)
+
 ## Why first order
 
 Betaflight's ADRC block (3-state ESO, `kp = wc^2`, `kd = 2*wc`) assumes a
@@ -92,55 +162,6 @@ Patch 0001 (against `d9c5097`):
 | `libraries/APM_Control/AP_FW_Controller.h` | +2 |
 | `libraries/APM_Control/AP_FW_Controller.cpp` | +62 / -2 |
 | `ArduPlane/mode_autotune.cpp` | +9 |
-
-## Prerequisites
-
-The patch adds no dependencies; the surrounding build does.
-
-- **ArduPilot at `d9c5097` with submodules.** Patch 0001 only applies to that
-  commit, and `waf` needs a complete tree:
-
-  ```bash
-  git clone --recurse-submodules https://github.com/ArduPilot/ardupilot
-  cd ardupilot
-  git checkout d9c5097
-  git submodule update --init --recursive   # no-op after a recursive clone
-  ```
-
-  A different base needs `git apply --3way` plus a hunk-by-hunk review of
-  `_get_rate_out()`.
-
-- **git, make, gawk, gcc/g++.** SITL builds with the host compiler.
-- **ARM cross-compiler for flight boards:** ArduPilot's pinned
-  `gcc-arm-none-eabi-10-2020-q4-major` from
-  `firmware.ardupilot.org/Tools/STM32-tools/`. ArduPilot is only tested with
-  that toolchain; a distro `arm-none-eabi-gcc` package is not a substitute.
-  SITL does not need it.
-- **Python 3 + venv:** `empy==3.3.4` (the 4.x line breaks the build),
-  `intelhex` (only for `arduplane_with_bl.hex`), `pexpect` (`sim_vehicle.py`),
-  `pyserial` (`Tools/scripts/uploader.py`). `pymavlink`/MAVProxy only for
-  SITL and autotest.
-- **Linux serial access:** user in `dialout`; `ModemManager`/`brltty` must not
-  claim `/dev/ttyACMx` — ArduPilot's prereq script removes both for this
-  reason.
-- Optional: `ccache`.
-
-On Ubuntu/Debian, from inside the ArduPilot tree:
-
-```bash
-Tools/environment_install/install-prereqs-ubuntu.sh -y
-. ~/.profile
-```
-
-It installs the packages, the ARM toolchain and (on recent releases) the venv.
-On other distributions install the equivalents by hand; `BASE_PKGS` and
-`PYTHON_PKGS` in that script are the authoritative lists. On Fedora:
-
-```bash
-sudo dnf install git make gawk gcc gcc-c++ python3 python3-pip python3-devel ccache
-```
-
-and use the pinned ARM tarball, not dnf's `arm-none-eabi` package.
 
 ## Apply
 
