@@ -1,9 +1,12 @@
-# LADRC / INDI rate controller for ArduPilot
+# LADRC rate controller for ArduPlane
 
 A drop-in replacement for the roll and pitch **rate** PID of ArduPlane, using a
-first-order Linear Active Disturbance Rejection Controller (LADRC). The same patch
-also carries an INDI variant, selected at build time.
+first-order Linear Active Disturbance Rejection Controller (LADRC).
 
+* **ArduPlane only.** The patch changes `AP_FW_Controller` and `ModeAutoTune` in the
+  Plane tree and nothing else. It does not apply to ArduCopter, Rover, Sub or Blimp:
+  those run their own rate loops (`AC_AttitudeControl`, `AR_AttitudeControl`) and are
+  untouched by it.
 * Base: **ArduPlane 4.7.3**, commit `d9c5097` (`Plane: version to 4.7.3`)
 * Integration point: `AP_FW_Controller::_get_rate_out()` — one function serves both
   roll and pitch, so no other flight code changes
@@ -71,11 +74,10 @@ Values used in the runs below: `wc 3.0 / wo 6.0 / b0 0.5`, `FF 0.345`, `IMAX 0.6
 
 ```
 patches/
-  0001-ladrc-indi-rate-controller.patch   LADRC + INDI + caller wiring + AUTOTUNE block
+  0001-ladrc-rate-controller.patch        LADRC + caller wiring + AUTOTUNE block
   0002-takeoff-full-throttle-test.patch   TEST ONLY, read the warning below
 hwdefs/
   novtol.hwdef          HAL_QUADPLANE_ENABLED 0 (saves flash on 1 MB boards)
-  novtol_indi.hwdef     same, but builds the INDI branch instead of LADRC
 README.md
 .gitignore
 LICENSE                 GPL-3.0, same as ArduPilot
@@ -87,10 +89,8 @@ Patch 0001 (against `d9c5097`):
 |---|---|
 | `libraries/APM_Control/AP_ADRC.h` | +72, new |
 | `libraries/APM_Control/AP_ADRC.cpp` | +93, new |
-| `libraries/APM_Control/AP_INDI.h` | +58, new |
-| `libraries/APM_Control/AP_INDI.cpp` | +58, new |
-| `libraries/APM_Control/AP_FW_Controller.h` | +4 |
-| `libraries/APM_Control/AP_FW_Controller.cpp` | +105 / -2 |
+| `libraries/APM_Control/AP_FW_Controller.h` | +2 |
+| `libraries/APM_Control/AP_FW_Controller.cpp` | +62 / -2 |
 | `ArduPlane/mode_autotune.cpp` | +9 |
 
 ## Apply
@@ -99,10 +99,19 @@ Patch 0001 (against `d9c5097`):
 git clone https://github.com/ArduPilot/ardupilot
 cd ardupilot
 git checkout d9c5097
-git apply /path/to/LADRCArdupilot/patches/0001-ladrc-indi-rate-controller.patch
+git apply /path/to/LADRCArdupilot/patches/0001-ladrc-rate-controller.patch
 ```
 
 ## Build
+
+ArduPilot's own build prerequisites apply. The two Python bits that bite first are
+`empy==3.3.4` (the 4.x line does not work) and `intelhex` (only needed for
+`arduplane_with_bl.hex`):
+
+```bash
+python3 -m venv venv && source venv/bin/activate
+pip install empy==3.3.4 intelhex
+```
 
 ```bash
 ./waf configure --board MatekF405-Wing --extra-hwdef /path/to/LADRCArdupilot/hwdefs/novtol.hwdef
@@ -110,13 +119,14 @@ git apply /path/to/LADRCArdupilot/patches/0001-ladrc-indi-rate-controller.patch
 ```
 
 The hwdef is optional for the controller itself. `HAL_QUADPLANE_ENABLED 0` is a
-pure fixed-wing trim: flash image 937 KB -> 812 KB, free flash 45,868 -> 171,012 B on
+pure fixed-wing trim: flash image 937 KB -> 812 KB, free flash ~46 KB -> ~171 KB on
 the F405. Fixed-wing modes, TECS and the ADRC patch are unaffected.
 
-For the INDI branch, configure with `hwdefs/novtol_indi.hwdef`
-(`AP_ADRC_ENABLED 0`, `AP_INDI_ENABLED 1`). Keep the define in a hwdef rather than a
-global `-D`: each controller's `.cpp` must compile non-empty, otherwise the caller
-sees the define and the link fails with `undefined reference to AP_ADRC::update`.
+For the stock PID path from the same tree, put `define AP_ADRC_ENABLED 0` in a hwdef and
+configure with `--extra-hwdef`: the `#else` branch of `_get_rate_out()` is untouched
+upstream code. Keep that define in a hwdef rather than a global `-D` — the caller and
+`AP_ADRC.cpp` must agree, otherwise the link fails with `undefined reference to
+AP_ADRC::update`.
 
 ## Building for another board
 
@@ -128,7 +138,7 @@ ArduPlane mode, nothing under `libraries/AP_HAL_ChibiOS`. What changes per board
 git clone https://github.com/ArduPilot/ardupilot
 cd ardupilot
 git checkout d9c5097                       # the version this patch is written against
-git apply /path/to/patches/0001-ladrc-indi-rate-controller.patch
+git apply /path/to/patches/0001-ladrc-rate-controller.patch
 
 ./waf list_boards | tr ' ' '\n' | grep -i wing    # exact board names
 ./waf configure --board KakuteF7Mini              # any name under libraries/AP_HAL_ChibiOS/hwdef/
@@ -215,33 +225,6 @@ here mean wc/wo/b0 — entering AUTOTUNE would corrupt the tuning. `ModeAutoTune
 returns false with the message `AUTOTUNE disabled in ADRC build`. Verified in SITL:
 the mode is refused and the parameter values are untouched.
 
-## INDI variant
-
-```bash
-git apply patches/0001-ladrc-indi-rate-controller.patch
-./waf configure --board MatekF405-Wing --extra-hwdef /path/to/hwdefs/novtol_indi.hwdef
-./waf plane
-```
-
-INDI commands a *change* of deflection instead of an absolute one:
-
-```
-rate_dot = LPF(d(measured_rate)/dt)
-nu       = kp * (target_rate - measured_rate)
-u        = clamp(u_prev + (nu - rate_dot) / G)
-```
-
-`G` (mapped to `<axis>_RATE_D`) is the only plant knowledge it needs, which is why it
-should tolerate mass/CG/speed changes better than a fixed-gain PID. The price is that
-it differentiates the gyro, so rate noise goes straight into the command.
-
-Measured under `SIM_GYR1_RND` 0.03 with 10 m/s wind: aileron std 228 us vs PID 13.8 us
-and ADRC 5.5 us, flips 69 vs 33/31. Lowering `kp` 6->3 and slowing `FLTD` 12->2 Hz only
-shrank the symptom (~163-204 us) while removing the responsiveness that justifies INDI.
-It random-walks the surface because `u_prev += delta_u` integrates the differentiated
-noise. It needs a model-based angular-acceleration observer — which is what the ADRC
-ESO already is. Treat the INDI branch as an experiment, not a product.
-
 ## Measured results (SITL, ArduPlane 4.7.3, 50 Hz loop)
 
 Best tuned PID vs ADRC 3/6/0.5, 10 m/s wind with `SIM_WIND_TURB` 0.5 m/s (5% — a mild
@@ -318,18 +301,17 @@ ramp. It exists because the SITL comparison needed identical, repeatable takeoff
   flashing stock firmware, write down the PID values you need afterwards** (stock
   roll 0.08 / 0.15 / 0, pitch 0.04 / 0.15 / 0 with `FF 0.345`), or the plane will
   fly with LADRC numbers interpreted as PID gains.
-* INDI differentiates the gyro; a clean-SITL result does not transfer to a vibrating
-  airframe. Run it with gyro noise before trusting it.
 
 ## How the patch in this repo was verified
 
-1. The patch was generated from the exact working tree used for the SITL runs
-   (ArduPlane 4.7.3, commit `d9c5097`), not retyped from notes.
+1. `AP_ADRC.{h,cpp}` and the ADRC branch of `_get_rate_out()` are taken byte-for-byte
+   from the working tree used for the SITL runs (ArduPlane 4.7.3, `d9c5097`); only the
+   experimental INDI branch that shared that tree was dropped.
 2. `git apply --check` against a pristine clone of `d9c5097` — clean.
-3. After applying, all eight touched files compare byte-for-byte identical to the
-   tested tree.
-4. That tree was built for `MatekF405-Wing` (~812 KB flash image with the quadplane
-   trim) and for SITL, which is where the numbers above come from.
+3. After applying, all five touched files compare identical to that reference tree.
+4. The patched tree was then rebuilt from scratch for `sitl` and for `MatekF405-Wing`
+   with `hwdefs/novtol.hwdef`, to confirm the stripped tree still compiles and links
+   for both targets. The ADRC code that produced the numbers above is unchanged.
 
 ## Credits and license
 
