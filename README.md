@@ -110,7 +110,7 @@ git apply /path/to/LADRCArdupilot/patches/0001-ladrc-indi-rate-controller.patch
 ```
 
 The hwdef is optional for the controller itself. `HAL_QUADPLANE_ENABLED 0` is a
-pure fixed-wing trim: image 937,172 -> 812,028 B, free flash 45,868 -> 171,012 B on
+pure fixed-wing trim: flash image 937 KB -> 812 KB, free flash 45,868 -> 171,012 B on
 the F405. Fixed-wing modes, TECS and the ADRC patch are unaffected.
 
 For the INDI branch, configure with `hwdefs/novtol_indi.hwdef`
@@ -147,7 +147,9 @@ Board rules:
 
 * The `--board` argument must be the exact directory name from
   `libraries/AP_HAL_ChibiOS/hwdef/` (`ls` that dir, or use `./waf list_boards`). A typo
-  gives a configure error, not a silent wrong build.
+  gives a configure error, not a silent wrong build. Variants such as
+  `MatekF405-Wing-bdshot` or `MatekH743` are separate names — pick the one matching your
+  board revision, not the closest-looking string.
 * `hwdefs/novtol.hwdef` is reusable on any ChibiOS board — it contains a single
   `define HAL_QUADPLANE_ENABLED 0` and nothing board-specific:
   `./waf configure --board MatekF765-Wing --extra-hwdef /path/to/hwdefs/novtol.hwdef`.
@@ -174,7 +176,8 @@ firmware image. Any ArduPilot uploader understands it.
 `build/<board>/bin/arduplane.apj`. Works when the board still has its ArduPilot
 bootloader, which is the factory state for every supported board.
 
-**uploader.py** — no GUI, ships in the tree, same directory as the firmware:
+**uploader.py** — no GUI, ships in the tree at `Tools/scripts/uploader.py`; point it at
+the `.apj`:
 
 ```bash
 python3 Tools/scripts/uploader.py --port COM7 build/<board>/bin/arduplane.apj
@@ -325,8 +328,8 @@ ramp. It exists because the SITL comparison needed identical, repeatable takeoff
 2. `git apply --check` against a pristine clone of `d9c5097` — clean.
 3. After applying, all eight touched files compare byte-for-byte identical to the
    tested tree.
-4. That tree was built for `MatekF405-Wing` (image 812,028 B with the quadplane trim)
-   and for SITL, which is where the numbers above come from.
+4. That tree was built for `MatekF405-Wing` (~812 KB flash image with the quadplane
+   trim) and for SITL, which is where the numbers above come from.
 
 ## Credits and license
 
